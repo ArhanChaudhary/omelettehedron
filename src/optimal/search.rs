@@ -20,6 +20,7 @@ use super::coords::*;
 use super::tables::{exact, Bounds, MAX_K};
 use crate::cube::*;
 use crate::notation::{solution_to_physical, Frame, PhysMove};
+use crate::orientation::rotations;
 use crate::progress::{self, rate, with_heartbeat, Bound, Watch};
 use crate::prune::{decode, Prun};
 use std::collections::HashMap;
@@ -44,6 +45,11 @@ pub struct Limits {
     /// unless it is as short as the bound proven before. For deciding whether a position needs
     /// more than this many moves, without the cost of the iterations below it
     pub start_depth: Option<usize>,
+    /// Fixed orientation: the frame the solution must leave the puzzle in
+    /// (`Frame::identity()`: as it was scrambled from), not any orientation; see
+    /// [`crate::orientation`]. Face turns only: with slices or wide turns in the move set the
+    /// search stops at once with [`Stop::Orientation`].
+    pub orientation: Option<Frame>,
 }
 
 /// Why a search ended.
@@ -60,6 +66,9 @@ pub enum Stop {
     MaxLength,
     /// the tables are not distance tables for the position (never with checked tables)
     BadTables,
+    /// a fixed orientation ([`Limits::orientation`]) the search cannot give: with slices or
+    /// wide turns in the move set, or a frame that face turns cannot reach
+    Orientation,
 }
 
 /// One completed (or interrupted) iteration.
@@ -283,6 +292,8 @@ struct Shared<'a, B: Bounds, const N: usize> {
     /// symmetric start: the symmetries (other than the identity) that fix the root, if the
     /// task levels are filtered (see [`Shared::dedup`]); empty otherwise
     symmetries: Vec<usize>,
+    /// fixed orientation: the rotation a solution must make ([`crate::orientation`])
+    orient: Option<u8>,
 }
 
 impl<B: Bounds, const N: usize> Shared<'_, B, N> {
@@ -318,6 +329,14 @@ impl<B: Bounds, const N: usize> Shared<'_, B, N> {
         // solution is checked on the cubie model as well)
         if self.cube.apply_seq(&moves) != Cube::solved() {
             debug_assert!(false, "a leaf passed as solved but the moves do not solve");
+            return;
+        }
+        // (with a fixed orientation the search runs as without one: a solution that ends in
+        // another orientation is passed over, and the search goes on)
+        if self
+            .orient
+            .is_some_and(|r| rotations().of_path(moves.iter().copied()) != r)
+        {
             return;
         }
         let mut sols = self.sols.lock().unwrap_or_else(PoisonError::into_inner);
@@ -490,7 +509,8 @@ impl<B: Bounds, const N: usize> Shared<'_, B, N> {
     /// Symmetric start: of the tasks of one level (in the order of their move prefixes) whose
     /// positions are conjugate under the root's symmetries, keep the first. Conjugate positions
     /// are equally far from solved, so only one optimal solution is needed per class (the
-    /// filter is off when `-n` asks for more):
+    /// filter is off when `-n` asks for more, and with a fixed orientation, which conjugation
+    /// does not keep):
     /// let `g` be the smallest prefix of its length of a canonical optimal solution, and `q`
     /// a smaller task conjugate to it; `q` followed by an optimal solution of its position is
     /// optimal, and its canonical form starts with `q`, or with `q`'s last move replaced by a
@@ -731,6 +751,18 @@ fn solve_n<B: Bounds, const N: usize>(
         out.elapsed = start.elapsed().as_secs_f64();
         return out;
     };
+    let orient = match limits.orientation {
+        None => None,
+        Some(target) => {
+            let r = rotations().for_solve(b.moves(), frame, target);
+            if r.is_none() {
+                out.stop = Stop::Orientation;
+                out.elapsed = start.elapsed().as_secs_f64();
+                return out;
+            }
+            r
+        }
+    };
     // the symmetries of the octahedron (other than the identity) that fix the position
     let root_syms: Vec<usize> = {
         let sym = super::sym::sym48();
@@ -752,11 +784,13 @@ fn solve_n<B: Bounds, const N: usize>(
         stats: Mutex::new(PruneStats::default()),
         prune_stats: std::env::var("FTO_OPT_PRUNE_STATS").is_ok_and(|v| v == "1"),
         sols: Mutex::new(vec![]),
-        symmetries: if limits.max_solutions.is_none() && sym_start() {
+        // (conjugate positions are equally far from solved, but not from a given orientation)
+        symmetries: if limits.max_solutions.is_none() && orient.is_none() && sym_start() {
             root_syms.clone()
         } else {
             vec![]
         },
+        orient,
     };
     let root = Task {
         path: [0; MAX_SPLIT],

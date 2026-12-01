@@ -32,6 +32,8 @@ pub struct Job {
     pub moves: Option<Vec<PhysMove>>,
     /// the pattern, if given as one
     pub pattern: Option<PatternInput>,
+    /// the frame its solution must end in (`--fixed-orientation`, set by `solve`); `None`: any
+    pub orientation: Option<Frame>,
 }
 
 impl Job {
@@ -121,6 +123,7 @@ pub fn read_jobs(input: &InputArgs, usual: Option<&str>) -> Result<Vec<Entry>, E
                     frame: Frame::identity(),
                     moves: None,
                     pattern: None,
+                    orientation: None,
                 })
             })
             .collect());
@@ -169,6 +172,7 @@ fn read_position(text: &str, inverse: bool, usual: Option<[char; 8]>) -> Result<
                 frame,
                 moves: Some(m),
                 pattern: None,
+                orientation: None,
             });
         }
         Err(e) => e,
@@ -194,6 +198,7 @@ fn read_pattern(text: &str, usual: Option<[char; 8]>) -> Result<Job, pattern::Pa
         frame: Frame::identity(),
         moves: None,
         pattern: Some(PatternInput { pattern: p, usual }),
+        orientation: None,
     })
 }
 

@@ -8,6 +8,7 @@
 use crate::coord::*;
 use crate::cube::*;
 use crate::fast::*;
+use crate::orientation::rotations;
 use crate::prune::*;
 use crate::sym::*;
 use rayon::prelude::*;
@@ -535,6 +536,12 @@ pub struct Phase2 {
     corner_xb: Vec<[u8; 12]>,
     pub dist: Vec<u8>,
     pub emoves: Vec<[u16; N_MOVES]>,
+    /// With a fixed orientation ([`crate::orientation`]; built when first needed): the rotation
+    /// that the A-move completions of each position make, indexed like `dist`. It is the same
+    /// for all of them: two completions differ by a sequence that is the identity in the fixed
+    /// frame, and A-moves never turn the whole puzzle alone (tests/orientation.rs checks this
+    /// on every position by breadth-first search over positions and rotations).
+    rot: std::sync::OnceLock<Vec<u8>>,
 }
 
 pub const N_P2_EDGE: usize = 972;
@@ -623,6 +630,7 @@ impl Phase2 {
             corner_xb,
             dist,
             emoves,
+            rot: std::sync::OnceLock::new(),
         }
     }
 
@@ -661,6 +669,59 @@ impl Phase2 {
         } else {
             None
         }
+    }
+
+    /// The rotation of each position's completions (`rot`), built on first use by one
+    /// breadth-first pass from solved, whose completion makes none: a move `m` from `x` leads to
+    /// a position whose completion makes `of_move[m]^-1` times that of `x`.
+    pub fn rot_table(&self) -> &[u8] {
+        self.rot.get_or_init(|| {
+            let rt = rotations();
+            let mt = move_tables();
+            let amoves: Vec<usize> = (0..N_MOVES).filter(|&m| is_a_move(m)).collect();
+            let mut rot = vec![u8::MAX; self.dist.len()];
+            // (solved is index 0)
+            rot[0] = 0;
+            let mut fr = vec![0usize];
+            while !fr.is_empty() {
+                let mut nf = vec![];
+                for &x in &fr {
+                    let (c, e) = (x / N_P2_EDGE, x % N_P2_EDGE);
+                    let q = usize::from(rot[x]);
+                    for &m in &amoves {
+                        let y = mt.c[c][m] as usize * N_P2_EDGE + self.emoves[e][m] as usize;
+                        if rot[y] == u8::MAX {
+                            rot[y] = rt.mul[usize::from(rt.inv[usize::from(rt.of_move[m])])][q];
+                            nf.push(y);
+                        }
+                    }
+                }
+                fr = nf;
+            }
+            rot
+        })
+    }
+
+    /// The rotation that the A-move completions of a position make (`None` if it is not in
+    /// `H_A`).
+    #[inline]
+    pub fn rotation(&self, cube: &Cube) -> Option<u8> {
+        self.rot_table().get(self.index(cube)?).copied()
+    }
+
+    /// Phase-2 length of a position whose A-move completion must also make rotation `q` (an
+    /// index of [`rotations`]): `None` if it is not in `H_A` or its completions make another.
+    #[inline]
+    pub fn length_rot(&self, cube: &Cube, q: u8) -> Option<u8> {
+        let i = self.index(cube)?;
+        (self.rot_table().get(i) == Some(&q)).then(|| self.dist[i])
+    }
+
+    /// Optimal phase-2 move sequence (A moves only) for a position in `H_A` whose completions
+    /// make rotation `q`.
+    pub fn solve_rot(&self, cube: &Cube, q: u8) -> Option<Vec<usize>> {
+        self.length_rot(cube, q)?;
+        self.solve(cube)
     }
 
     pub fn histogram(&self) -> Vec<u64> {

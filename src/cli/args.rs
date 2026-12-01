@@ -40,9 +40,23 @@ pub struct InputArgs {
 pub struct UsualArgs {
     /// For positions given as patterns: your solved puzzle as you usually hold it to scramble,
     /// as the colours of U R F L B BL D BR (8 characters, the letters of the pattern). The
-    /// scramble printed after the solution then also starts from that hold
+    /// scramble printed after the solution then also starts from that hold, and with
+    /// --fixed-orientation the solution ends in it
     #[arg(long, value_name = "COLOURS")]
     pub usual: Option<String>,
+}
+
+/// `--fixed-orientation` (`solve`).
+#[derive(clap::Args, Clone, Debug)]
+#[command(next_help_heading = "Search")]
+pub struct OrientationArgs {
+    /// End in the orientation the puzzle was scrambled from (white U, red R, green F, purple L,
+    /// ...), not in any: face turns can turn the whole puzzle, so a solution may otherwise
+    /// leave it solved but turned. Patterns end in the hold of --usual, without it in the
+    /// standard hold of the default letters (WRGPBOYA on U R F L B BL D BR). Solutions can be
+    /// longer and proofs slower. Face turns only (not with --moves)
+    #[arg(long, conflicts_with = "moves")]
+    pub fixed_orientation: bool,
 }
 
 /// When a solve stops (`solve`, `bench`); without either, it runs until its solution is

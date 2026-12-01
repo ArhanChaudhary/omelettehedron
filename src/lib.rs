@@ -59,6 +59,7 @@ pub mod light;
 pub mod mem;
 pub mod notation;
 pub mod optimal;
+pub mod orientation;
 pub mod pattern;
 pub mod preflight;
 pub mod progress;

@@ -90,6 +90,7 @@ pub fn run<B: Bounds>(
                 Stop::Time => "  (time limit)",
                 Stop::MaxLength => "  (longer than the length limit)",
                 Stop::BadTables => "  (bad tables)",
+                Stop::Orientation => "  (fixed orientation not supported)",
             }
         );
         results.push(r);

@@ -85,7 +85,25 @@ unique: the solver itself treats centres of a colour as interchangeable, so its 
 lower bound for the pure puzzle. `bench/hard.tsv` lists hard positions (`scripts/bench-hard.sh`).
 
 Face turns can rotate the whole puzzle, so a solution ends in the solved state in *some*
-orientation. Internally the front corner is held fixed.
+orientation. Internally the front corner is held fixed. With `--fixed-orientation` it ends in
+the orientation the scramble started from (see below).
+
+### Fixed orientation
+
+`solve two-phase | optimal | combined --fixed-orientation` only accepts solutions that leave the
+puzzle as it was scrambled from: white U, red R, green F, purple L (the standard hold). A pattern
+ends in the hold of `--usual`, or without it in the standard hold of the default letters
+(`WRGPBOYA`); other letters need `--usual`.
+
+Turning the whole puzzle takes 16 face turns (`Uv`: `D U' B' BR D U' L' BL D U' R' F D U' B'
+BR`), so a solution can be longer than without the flag, by up to that much near a rotation.
+The optimal solver searches as before and passes over solutions that end turned. The two-phase
+solver checks the orientation in phase 2, where it is fixed by the position, so only about 1 in 12
+phase-1 leaves can be completed: its first solutions come 5-10x later on random positions, and
+positions near a rotation (such as a pattern entered holding the puzzle turned, close to solved)
+are slow for it; use the optimal solver there. Face turns only: not with `--moves`, whose
+canonical move order is not complete once the rotation counts. Without the flag nothing changes
+(the same node counts).
 
 ### Move sets
 
@@ -149,6 +167,9 @@ target/release/omelettehedron solve two-phase --tier large -t 1 < scrambles.txt
 # a position given as the algorithm that solves it: solve that algorithm's inverse
 target/release/omelettehedron solve two-phase --tier large --inverse "U F BL B' U B' BL BR' ..."
 
+# end in the orientation the scramble started from (see "Fixed orientation")
+target/release/omelettehedron solve optimal --tier medium --fixed-orientation "U R' BL F D B' L BR"
+
 # show what the search is doing while it runs (stderr; see "Progress" below)
 target/release/omelettehedron solve two-phase --tier large --progress "U R' BL F D B' L BR"
 
@@ -166,7 +187,8 @@ target/release/omelettehedron solve two-phase "U R' BL F D B' L BR"
 
 The three `solve` methods take the same options for the positions (a scramble, a
 [pattern](#patterns), one per line on stdin, `--patterns`, `--random N --seed S`, `--inverse`),
-the limits (`-t`, `-l`), the tables (`--tables`, `--moves`, `--force`, `--min-free-memory`) and
+the limits (`-t`, `-l`), `--fixed-orientation`, the tables (`--tables`, `--moves`, `--force`,
+`--min-free-memory`) and
 the output (`-q`, `-v`, `--progress`), and print the same way. On stdout, each new bound comes
 as soon as it is found, with the time and the solver: every better solution (`upper`, the
 optimal length is at most this) and every larger proven lower bound (`lower`, no solution has

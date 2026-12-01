@@ -23,8 +23,8 @@
 
 use crate::cube::{defs, perm_parity, Cube, Stickers};
 use crate::geometry::{
-    det, face_of_normal, is_a_face, mat_vec, octahedral_group, transpose, Kind, Mat, FACES,
-    FACE_NAMES, V3,
+    det, face_of_normal, is_a_face, mat_vec, octahedral_group, rotation_group, transpose, Kind,
+    Mat, FACES, FACE_NAMES, V3,
 };
 use crate::notation::{apply_physical, PhysMove};
 use std::fmt;
@@ -402,6 +402,39 @@ pub fn solves(p: &[char; STICKERS], moves: &[PhysMove]) -> bool {
 /// A solved pattern with the face colours `colours` (picture order).
 pub fn solved(colours: &[char; 8]) -> [char; STICKERS] {
     std::array::from_fn(|i| colours[i / 9])
+}
+
+/// The face colours (picture order, as `--usual` gives them) of the standard hold with the
+/// letters of [`DEFAULT_SYMBOLS`]: `WRGPBOYA`.
+pub fn default_hold() -> [char; 8] {
+    PICTURE_FACES.map(|f| DEFAULT_SYMBOLS[f])
+}
+
+/// The frame in which the position of pattern `p` ([`position`], whose frame is the identity)
+/// is solved with the face colours `hold` (picture order): the frame a fixed-orientation
+/// solution must end in to leave the puzzle in that hold (see [`crate::orientation`]). `None`
+/// if `p` is not a valid pattern or no solution can end in `hold`: other colours, a mirrored
+/// colour scheme, or one of the 12 holds with the colours of the two halves of the faces
+/// swapped (a quarter turn about a corner, which face turns cannot make).
+pub fn hold_frame(p: &[char; STICKERS], hold: &[char; 8]) -> Option<Mat> {
+    let st = position(p).ok()?.to_stickers();
+    let pics = picture_stickers();
+    // the internal face of each colour (its home in the frame of the pattern as held)
+    let face_of = |c: char| {
+        (0..STICKERS)
+            .find(|&i| p[i] == c)
+            .map(|i| st[pics[i]] as usize)
+    };
+    // physical face (index into FACE_NAMES) and the internal face whose colour it must show
+    let want: Vec<(usize, usize)> = PICTURE_FACES
+        .iter()
+        .zip(hold)
+        .map(|(&f, &c)| Some((f, face_of(c)?)))
+        .collect::<Option<_>>()?;
+    rotation_group().into_iter().find(|r| {
+        want.iter()
+            .all(|&(f, g)| face_of_normal(mat_vec(r, FACES[g])) == f)
+    })
 }
 
 /// A scramble that makes a pattern: the solution reversed, applied to a solved puzzle.

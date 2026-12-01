@@ -14,6 +14,7 @@ use crate::fast::*;
 use crate::geometry::{transpose, Mat, IDENTITY};
 use crate::notation::*;
 use crate::optimal::sym::sym48;
+use crate::orientation::rotations;
 use crate::progress::{rate, tasks, with_heartbeat, Bound, Watch};
 use crate::prune::decode;
 use crate::tables::*;
@@ -49,6 +50,11 @@ pub struct Limits {
     /// small tier, 10 x 17 moves: 6.2 s against 2.4 s per position), but solutions appear
     /// along the way. (The same as `Watch::improve`.)
     pub improve: bool,
+    /// Fixed orientation: the frame the solution must leave the puzzle in
+    /// (`Frame::identity()`: as it was scrambled from), not any orientation; see
+    /// [`crate::orientation`]. Face turns only: with slices or wide turns in the move set there
+    /// is no solution.
+    pub orientation: Option<Frame>,
 }
 
 impl Limits {
@@ -170,6 +176,8 @@ struct Shared<'a, I: AeIndex, const N: usize> {
     /// symmetric start: the symmetries of the octahedron (other than the identity) that fix
     /// the root, once looked for (see [`Shared::dedup`]); unset or empty: no filter
     symmetries: std::sync::OnceLock<Vec<usize>>,
+    /// fixed orientation: the rotation a solution must make ([`crate::orientation`])
+    orient: Option<u8>,
 }
 
 /// A node of the top levels of the search tree (see [`Shared::tasks`]).
@@ -412,7 +420,12 @@ impl<I: AeIndex, const N: usize> Shared<'_, I, N> {
         let d1 = path.len();
         // The tables only bound the distance to H_A, so membership is checked in full here
         // (with the small tier, for example, the edge chirality is not in the tables).
-        if let Some(d2) = self.t.p2.length(&cube) {
+        let rot = self.orient.map(|r| phase2_rotation(s, path, r));
+        let d2 = match rot {
+            None => self.t.p2.length(&cube),
+            Some(q) => self.t.p2.length_rot(&cube, q),
+        };
+        if let Some(d2) = d2 {
             let n = self.count.fetch_add(1, Ordering::Relaxed) + 1;
             if self.limits.max_solutions.is_some_and(|k| n >= k) {
                 self.stop.store(true, Ordering::Relaxed);
@@ -421,8 +434,12 @@ impl<I: AeIndex, const N: usize> Shared<'_, I, N> {
             if total < self.best_len.load(Ordering::Relaxed) {
                 let mut g = self.best.lock().unwrap_or_else(PoisonError::into_inner);
                 if total < self.best_len.load(Ordering::Relaxed) {
-                    // (the position is in H_A, so phase 2 always succeeds)
-                    let p2 = self.t.p2.solve(&cube);
+                    // (the position is in H_A, and with a fixed orientation the phase-2
+                    // length says a completion exists, so phase 2 always succeeds)
+                    let p2 = match rot {
+                        None => self.t.p2.solve(&cube),
+                        Some(q) => self.t.p2.solve_rot(&cube, q),
+                    };
                     debug_assert!(p2.is_some(), "phase 2 failed");
                     let Some(p2) = p2 else { return };
                     // map the side's internal moves back to the original frame
@@ -1509,7 +1526,8 @@ impl<I: AeIndex, const N: usize> Shared<'_, I, N> {
     /// leaf's own class leaves a shorter phase-1 path to the same subgroup, both found in an
     /// earlier iteration. So it is a smaller path than `g` that solves within the bound, a
     /// contradiction: `g`'s prefix is the first of its class at every level. Off when solutions
-    /// are counted (`-n`) and with slices; `FTO_SYMSTART=0` turns it off.
+    /// are counted (`-n`), with slices and with a fixed orientation; `FTO_SYMSTART=0` turns it
+    /// off.
     ///
     /// Measured when added (one thread per position, `--batch`): 512 order-3 positions that
     /// need more than 5 s, `-l 23 -t 1440`, large tier on an 8-core aarch64 laptop: 0.41x CPU
@@ -1545,6 +1563,20 @@ impl<I: AeIndex, const N: usize> Shared<'_, I, N> {
             }
         }
         out
+    }
+}
+
+/// Fixed orientation: the rotation that the phase-2 moves of a leaf on side `s` reached by
+/// `path` (moves of side 0's frame) must make for the whole solution to make rotation `r`, in the
+/// side's frame (side 1: conjugated by `SWAP_AB`, as its moves are).
+fn phase2_rotation(s: usize, path: &[usize], r: u8) -> u8 {
+    let rt = rotations();
+    let done = rt.inv[usize::from(rt.of_path(path.iter().copied()))];
+    let q = rt.mul[usize::from(done)][usize::from(r)];
+    if s & 1 == 0 {
+        q
+    } else {
+        rt.swap[usize::from(q)]
     }
 }
 
@@ -1652,19 +1684,31 @@ fn solve_n<I: AeIndex, const N: usize>(
 ) -> Outcome {
     let start = Instant::now();
     let own_stop = AtomicBool::new(false);
+    let nothing = || Outcome {
+        solution: None,
+        length: None,
+        solutions_found: 0,
+        nodes: 0,
+        leaves: 0,
+        leaves_by_side: [0; 2],
+        elapsed: start.elapsed().as_secs_f64(),
+        optimal: false,
+        events: vec![],
+    };
+    // not a valid position in the fixed frame: nothing to search
     let Some(cube_b) = cube.conjugate(&SWAP_AB) else {
-        // not a valid position in the fixed frame: nothing to search
-        return Outcome {
-            solution: None,
-            length: None,
-            solutions_found: 0,
-            nodes: 0,
-            leaves: 0,
-            leaves_by_side: [0; 2],
-            elapsed: start.elapsed().as_secs_f64(),
-            optimal: false,
-            events: vec![],
-        };
+        return nothing();
+    };
+    let orient = match limits.orientation {
+        None => None,
+        Some(target) => match rotations().for_solve(t.moves, frame, target) {
+            Some(r) => {
+                // (the phase-2 table with rotations, built here rather than by the first leaf)
+                t.p2.rot_table();
+                Some(r)
+            }
+            None => return nothing(),
+        },
     };
     let x = [fast().of(&cube), fast().of(&cube_b)];
     let (h0, h1) = (t.exact_fast(&x[0]), t.exact_fast(&x[1]));
@@ -1679,7 +1723,12 @@ fn solve_n<I: AeIndex, const N: usize>(
     // for (from the sticker model, about 1 ms) once an iteration has evaluated
     // `SYMSTART_NODES` nodes, so quick solves pay nothing; the filter holds iteration by
     // iteration, so it can start at any one.
-    let symstart = limits.max_solutions.is_none() && !t.moves.slice && N == N_MOVES && sym_start();
+    // (conjugate positions are equally far from solved, but not from a given orientation)
+    let symstart = limits.max_solutions.is_none()
+        && orient.is_none()
+        && !t.moves.slice
+        && N == N_MOVES
+        && sym_start();
     if !symstart && std::env::var_os("FTO_DEBUG").is_some() {
         eprintln!("  symmetric start: off");
     }
@@ -1738,6 +1787,7 @@ fn solve_n<I: AeIndex, const N: usize>(
             _ => None,
         },
         symmetries: std::sync::OnceLock::new(),
+        orient,
     };
     let lo = (0..2)
         .map(|s| sh.root.h_ae[s].max(sh.root.h_cb[s]) as usize)

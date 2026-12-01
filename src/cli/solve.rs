@@ -2,16 +2,18 @@
 //! solver, the optimal solver, or both at once. The three take the same options where they
 //! mean the same thing, and print the same way (see [`super::report`]).
 
-use super::args::{InputArgs, LimitArgs, OutputArgs, TableArgs, UsualArgs};
-use super::input::{none_read, read_jobs, unread, Entry, Job};
+use super::args::{InputArgs, LimitArgs, OrientationArgs, OutputArgs, TableArgs, UsualArgs};
+use super::input::{none_read, read_jobs, unread, BadInput, Entry, Job};
 use super::load::{
     optimal_tables, optimal_tier, pool, table_error, two_phase_tier, with_bounds, with_two_phase,
 };
 use super::report::{print_result, Detail, Summary, Text, Tracker};
 use super::Error;
 use omelettehedron::combined::{self, Source, TwoPhaseMode};
+use omelettehedron::notation::Frame;
 use omelettehedron::optimal::search::{self as opt, Stop};
 use omelettehedron::optimal::tables::{Bounds, OptTier};
+use omelettehedron::pattern;
 use omelettehedron::progress::{Bound, Progress, Watch};
 use omelettehedron::search::{self as tp, Report};
 use omelettehedron::tables::{table_dir, AeIndex, Tables, Tier};
@@ -55,6 +57,8 @@ pub struct TwoPhaseArgs {
     usual: UsualArgs,
     #[command(flatten)]
     limits: LimitArgs,
+    #[command(flatten)]
+    orientation: OrientationArgs,
     /// Stop after this many solutions (every phase-2 completion counts, including ones longer
     /// than the best so far)
     #[arg(short = 'n', long, value_name = "N", help_heading = "Limits")]
@@ -102,6 +106,8 @@ pub struct OptimalArgs {
     usual: UsualArgs,
     #[command(flatten)]
     limits: LimitArgs,
+    #[command(flatten)]
+    orientation: OrientationArgs,
     /// Print up to this many solutions of the optimal length (all of them if fewer)
     #[arg(short = 'n', long, value_name = "N", help_heading = "Limits")]
     max_solutions: Option<u64>,
@@ -138,6 +144,8 @@ pub struct CombinedArgs {
     usual: UsualArgs,
     #[command(flatten)]
     limits: LimitArgs,
+    #[command(flatten)]
+    orientation: OrientationArgs,
     /// The two-phase solver goes straight for an optimal solution (as `solve two-phase
     /// --optimal`: target-length passes, from the largest lower bound either solver has
     /// proven), instead of improving its best solution step by step
@@ -185,14 +193,56 @@ fn detail(out: &OutputArgs, input: &InputArgs, jobs: &[Entry]) -> Detail {
     }
 }
 
-/// The positions to solve. If none can be read, each is reported and the run fails before any
-/// table is loaded.
-fn positions(input: &InputArgs, usual: &UsualArgs, quiet: bool) -> Result<Vec<Entry>, Error> {
-    let jobs = read_jobs(input, usual.usual.as_deref())?;
+/// The positions to solve, each with the frame it must end in with `--fixed-orientation` (a
+/// pattern whose hold cannot be told is an error). If none can be read, each is reported and
+/// the run fails before any table is loaded.
+fn positions(
+    input: &InputArgs,
+    usual: &UsualArgs,
+    orientation: &OrientationArgs,
+    quiet: bool,
+) -> Result<Vec<Entry>, Error> {
+    let mut jobs = read_jobs(input, usual.usual.as_deref())?;
+    if orientation.fixed_orientation {
+        for entry in &mut jobs {
+            if let Ok(job) = entry {
+                match target_frame(job) {
+                    Ok(f) => job.orientation = Some(f),
+                    Err(message) => {
+                        let label = job.label.clone();
+                        *entry = Err(BadInput { label, message });
+                    }
+                }
+            }
+        }
+    }
     if !jobs.iter().any(Result::is_ok) {
         none_read(&jobs, quiet)?;
     }
     Ok(jobs)
+}
+
+/// The frame a fixed-orientation solution of `job` ends in: the orientation a scramble or a
+/// random position starts from; for a pattern, the hold of `--usual`, or without it the
+/// standard hold of the default colour letters.
+fn target_frame(job: &Job) -> Result<Frame, String> {
+    let Some(pi) = &job.pattern else {
+        return Ok(Frame::identity());
+    };
+    let hold = pi.usual.unwrap_or_else(pattern::default_hold);
+    pattern::hold_frame(&pi.pattern, &hold)
+        .map(Frame)
+        .ok_or_else(|| match pi.usual {
+            Some(_) => "--fixed-orientation: turning cannot bring this pattern to the hold of \
+                        --usual (other colours, a mirrored scheme, or the colours of the two \
+                        halves of the faces swapped)"
+                .into(),
+            None => format!(
+                "--fixed-orientation: the pattern does not use the standard letters in the \
+                 standard scheme ({}): give its solved state as --usual",
+                pattern::default_hold().iter().collect::<String>()
+            ),
+        })
 }
 
 /// The texts (stdout, stderr) of the positions of `--batch` solved and not yet printed, and the
@@ -284,7 +334,7 @@ fn two_phase(a: &TwoPhaseArgs) -> Result<(), Error> {
         ..tp::Limits::default()
     };
     let quiet = a.output.quiet;
-    let jobs = positions(&a.input, &a.usual, quiet)?;
+    let jobs = positions(&a.input, &a.usual, &a.orientation, quiet)?;
     let d = detail(&a.output, &a.input, &jobs);
     let p = pool(a.threads)?;
     let dir = table_dir(a.tables.tables.as_deref());
@@ -314,6 +364,10 @@ fn two_phase_one<I: AeIndex>(
         text.out(&format!("# {}", job.label));
     }
     let tracker = Tracker::new(Source::TwoPhase, text, d.quiet);
+    let limits = tp::Limits {
+        orientation: job.orientation,
+        ..limits.clone()
+    };
     let o = {
         let on = |b: Bound| tracker.bound(b);
         let progress = every.map(|e| Progress::new(e, ""));
@@ -322,7 +376,7 @@ fn two_phase_one<I: AeIndex>(
             on_bound: Some(&on),
             ..Watch::default()
         };
-        tp::solve_watched(t, job.cube, job.frame, limits, Report::Quiet, &watch)
+        tp::solve_watched(t, job.cube, job.frame, &limits, Report::Quiet, &watch)
     };
     let r = tracker.finish(vec![]);
     print_result(text, job, &r, d, &[two_phase_stats(&o)]);
@@ -356,6 +410,7 @@ pub fn optimal_limits(
         time: limits.duration()?,
         max_length: limits.max_length,
         start_depth,
+        orientation: None,
     })
 }
 
@@ -364,7 +419,7 @@ fn optimal(a: &OptimalArgs) -> Result<(), Error> {
     let every = a.output.every()?;
     let limits = optimal_limits(&a.limits, a.max_solutions, a.start_depth)?;
     let quiet = a.output.quiet;
-    let jobs = positions(&a.input, &a.usual, quiet)?;
+    let jobs = positions(&a.input, &a.usual, &a.orientation, quiet)?;
     let d = detail(&a.output, &a.input, &jobs);
     let p = pool(a.threads)?;
     let dir = table_dir(a.tables.tables.as_deref());
@@ -392,6 +447,10 @@ fn optimal_one<B: Bounds>(
         text.out(&format!("# {}", job.label));
     }
     let tracker = Tracker::new(Source::Optimal, text, d.quiet);
+    let limits = opt::Limits {
+        orientation: job.orientation,
+        ..limits.clone()
+    };
     let o = {
         let on = |b: Bound| tracker.bound(b);
         let progress = every.map(|e| Progress::new(e, ""));
@@ -400,7 +459,7 @@ fn optimal_one<B: Bounds>(
             on_bound: Some(&on),
             ..Watch::default()
         };
-        opt::solve_watched(b, job.cube, job.frame, limits, d.verbose, &watch)
+        opt::solve_watched(b, job.cube, job.frame, &limits, d.verbose, &watch)
     };
     if o.stop == Stop::BadTables {
         return Err(
@@ -408,6 +467,9 @@ fn optimal_one<B: Bounds>(
                     regenerate)"
                 .into(),
         );
+    }
+    if o.stop == Stop::Orientation {
+        return Err(combined::ORIENTATION_ERROR.into());
     }
     let r = tracker.finish(o.solutions.clone());
     print_result(text, job, &r, d, &[optimal_stats(&o)]);
@@ -440,7 +502,7 @@ fn both(a: &CombinedArgs) -> Result<(), Error> {
     let every = a.output.every()?;
     let time = a.limits.duration()?;
     let quiet = a.output.quiet;
-    let jobs = positions(&a.input, &a.usual, quiet)?;
+    let jobs = positions(&a.input, &a.usual, &a.orientation, quiet)?;
     let d = detail(&a.output, &a.input, &jobs);
     // threads: split evenly unless given
     let total = a.threads.unwrap_or_else(rayon::current_num_threads).max(2);
@@ -499,6 +561,7 @@ fn both(a: &CombinedArgs) -> Result<(), Error> {
         },
         progress: every,
         print: !quiet,
+        orientation: None,
     };
     with_two_phase!(&a.tables, tier, quiet, |t| {
         let ot = optimal_tables(&a.tables, opt_tier, quiet)?;
@@ -515,6 +578,10 @@ fn both(a: &CombinedArgs) -> Result<(), Error> {
                 if d.header {
                     text.out(&format!("# {}", job.label));
                 }
+                let cfg = combined::Config {
+                    orientation: job.orientation,
+                    ..cfg.clone()
+                };
                 let o = combined::solve(&t, &b, &p_tp, &p_opt, job.cube, job.frame, &cfg)?;
                 let stats = [
                     format!("two-phase solver: {}", two_phase_stats(&o.two_phase)),

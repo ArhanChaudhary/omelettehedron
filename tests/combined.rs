@@ -55,6 +55,7 @@ fn config(mode: TwoPhaseMode, time: Option<Duration>) -> Config {
         mode,
         progress: None,
         print: false,
+        orientation: None,
     }
 }
 

@@ -708,3 +708,49 @@ fn optimal_start_depth() {
     assert!(!ok);
     assert!(err.contains("--start-depth"), "{err}");
 }
+
+/// `--fixed-orientation`: each method's solution leaves the puzzle as scrambled from (the
+/// scramble then the solution shows the solved pattern), here a position held turned, 4 moves
+/// from upright (`Uv` and 12 of the 16 moves that undo it); a pattern in other letters needs
+/// `--usual` and then ends in that hold; not with `--moves`.
+#[test]
+fn fixed_orientation() {
+    let scramble = "Uv D U' B' BR D U' L' BL D U' R' F";
+    let solved = pattern_of("U U U");
+    for method in ["two-phase", "optimal", "combined"] {
+        let (ok, out, err) = solve(method, &["-q", "--fixed-orientation", scramble], "");
+        assert!(ok, "{method}: {err}");
+        let solution = out.trim();
+        assert_eq!(solution.split_whitespace().count(), 4, "{method}: {out}");
+        assert_eq!(pattern_of(&format!("{scramble} {solution}")), solved);
+    }
+    // the same as a pattern in lower-case letters
+    let pattern = pattern_of(scramble).to_lowercase();
+    let (ok, out, err) = solve("two-phase", &["--fixed-orientation", &pattern], "");
+    assert!(!ok, "{out}");
+    assert!(err.contains("--usual"), "{err}");
+    let (ok, out, err) = solve(
+        "optimal",
+        &["--fixed-orientation", "--usual", "wrgpboya", &pattern],
+        "",
+    );
+    assert!(ok, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    let result = lines
+        .iter()
+        .position(|l| l.contains(" moves, optimal"))
+        .unwrap();
+    assert!(lines[result].starts_with("4 moves"), "{out}");
+    assert_eq!(lines[result - 1].split_whitespace().count(), 4, "{out}");
+    // it ends in the usual hold, so the scramble from there is the solution reversed
+    let from_usual = usual_scramble(&lines);
+    assert!(!from_usual.contains('v'), "{out}");
+    assert_eq!(from_usual.split_whitespace().count(), 4, "{out}");
+    let (ok, _, err) = solve(
+        "two-phase",
+        &["--fixed-orientation", "--moves", "slice", scramble],
+        "",
+    );
+    assert!(!ok);
+    assert!(err.contains("cannot be used with"), "{err}");
+}

@@ -50,6 +50,9 @@ impl Source {
     }
 }
 
+/// Why a fixed-orientation solve did not run (`Stop::Orientation`).
+pub const ORIENTATION_ERROR: &str = "a fixed orientation is for face turns only (not --moves)";
+
 /// Settings of a combined solve.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -63,6 +66,8 @@ pub struct Config {
     pub progress: Option<Duration>,
     /// print every new bound on stdout as it comes
     pub print: bool,
+    /// fixed orientation, for both solvers (see `search::Limits::orientation`)
+    pub orientation: Option<Frame>,
 }
 
 /// A bound and where it came from.
@@ -206,11 +211,13 @@ pub fn solve<I: AeIndex, B: Bounds>(
     // optimal mode (a stopping rule would turn the target-length passes off).
     let limits_tp = tp::Limits {
         cancel_after: cfg.time,
+        orientation: cfg.orientation,
         ..tp::Limits::default()
     };
     let limits_opt = opt::Limits {
         time: cfg.time,
         max_length: cfg.max_length,
+        orientation: cfg.orientation,
         ..opt::Limits::default()
     };
     let (o_tp, o_opt) = std::thread::scope(|s| {
@@ -224,7 +231,7 @@ pub fn solve<I: AeIndex, B: Bounds>(
             .map_err(|e| format!("cannot start a thread: {e}"))?;
         let o_opt =
             pool_opt.install(|| opt::solve_watched(b, cube, frame, &limits_opt, false, &watch_opt));
-        if o_opt.stop == opt::Stop::BadTables {
+        if matches!(o_opt.stop, opt::Stop::BadTables | opt::Stop::Orientation) {
             stop.store(true, Ordering::Relaxed);
         }
         let o_tp = h
@@ -238,6 +245,9 @@ pub fn solve<I: AeIndex, B: Bounds>(
              them to regenerate)"
                 .into(),
         );
+    }
+    if o_opt.stop == opt::Stop::Orientation {
+        return Err(ORIENTATION_ERROR.into());
     }
     let s = state.into_inner().unwrap_or_else(PoisonError::into_inner);
     if let Some(c) = s.conflict {
