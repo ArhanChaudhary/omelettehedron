@@ -1,6 +1,7 @@
 //! The command line: what `solve` prints (the same for its three methods), patterns read from
 //! stdin (`solve ... --patterns`) or given as arguments, the tier chosen from the table files
-//! when `--tier` is not given, `show` and `symmetric`.
+//! when `--tier` is not given, `show`, `symmetric`, and `interactive` sessions driven through
+//! a pipe.
 //!
 //! The solves use the small tiers: the files in `$FTO_TABLES` if both small tiers are complete
 //! there (nothing is ever written to it), otherwise tables generated once in the temporary
@@ -753,4 +754,251 @@ fn fixed_orientation() {
     );
     assert!(!ok);
     assert!(err.contains("cannot be used with"), "{err}");
+}
+
+/// A running `interactive` session on the small tiers (two threads), its output lines as they
+/// come.
+struct Session {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    /// (stderr, line)
+    lines: std::sync::mpsc::Receiver<(bool, String)>,
+    /// every line read so far, for failure messages
+    seen: Vec<String>,
+}
+
+impl Session {
+    fn start(method: &str, extra: &[&str]) -> Session {
+        use std::io::BufRead;
+        let dir = small_tables().to_str().unwrap();
+        let mut args = vec![
+            "interactive",
+            method,
+            "--tier",
+            "small",
+            "--tables",
+            dir,
+            "-j",
+            "2",
+        ];
+        if method == "combined" {
+            args.extend(["--optimal-tier", "small"]);
+        }
+        args.extend_from_slice(extra);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_omelettehedron"))
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        let out: Box<dyn std::io::Read + Send> = Box::new(child.stdout.take().unwrap());
+        let err: Box<dyn std::io::Read + Send> = Box::new(child.stderr.take().unwrap());
+        for (is_err, stream) in [(false, out), (true, err)] {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                for l in std::io::BufReader::new(stream)
+                    .lines()
+                    .map_while(Result::ok)
+                {
+                    if tx.send((is_err, l)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Session {
+            stdin: child.stdin.take(),
+            child,
+            lines,
+            seen: vec![],
+        }
+    }
+
+    fn send_bytes(&mut self, bytes: &[u8]) {
+        let stdin = self.stdin.as_mut().unwrap();
+        stdin.write_all(bytes).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn send(&mut self, cmd: &str) {
+        self.send_bytes(format!("{cmd}\n").as_bytes());
+    }
+
+    /// The stdout lines up to the first line (of stderr if `err`, else of stdout) that `pred`
+    /// accepts, which ends them.
+    fn until(&mut self, err: bool, pred: impl Fn(&str) -> bool) -> Vec<String> {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        let mut out = vec![];
+        loop {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            let Ok((e, l)) = self.lines.recv_timeout(left) else {
+                panic!(
+                    "expected output not seen; output:\n{}",
+                    self.seen.join("\n")
+                );
+            };
+            self.seen
+                .push(format!("{}{l}", if e { "[stderr] " } else { "" }));
+            let hit = e == err && pred(&l);
+            if !e || hit {
+                out.push(l);
+            }
+            if hit {
+                return out;
+            }
+        }
+    }
+
+    /// Close stdin (the end of the input) and wait for the session to end: the rest of stdout.
+    fn finish(mut self) -> Vec<String> {
+        drop(self.stdin.take());
+        let t = std::time::Instant::now();
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "exit status {status}");
+        assert!(t.elapsed().as_secs_f64() < 10.0, "slow exit");
+        self.lines.iter().filter(|x| !x.0).map(|x| x.1).collect()
+    }
+}
+
+/// Whether `solution` (as printed) turns `pattern` into a solved puzzle (every face one
+/// colour).
+fn solves(pattern: &[char; 72], solution: &str) -> bool {
+    let moves = omelettehedron::notation::parse_moves(solution).unwrap();
+    omelettehedron::pattern::solves(pattern, &moves)
+}
+
+/// The pattern of a scramble.
+fn scrambled(scramble: &str) -> [char; 72] {
+    omelettehedron::pattern::of_moves(&omelettehedron::notation::parse_moves(scramble).unwrap())
+}
+
+/// The lines of one solve, up to its result line: the solution before it.
+fn solution_of(lines: &[String]) -> &str {
+    lines[lines.len() - 2].as_str()
+}
+
+/// `interactive` with each method: `solve SCRAMBLE` then `wait` prints what `solve` prints
+/// (bounds, solution, result line) after a `# SCRAMBLE` line; `quit` ends the session.
+#[test]
+fn interactive_solves_as_solve_does() {
+    let scramble = "U R' BL F D B' L BR";
+    for method in ["two-phase", "optimal", "combined"] {
+        let mut s = Session::start(method, &[]);
+        s.until(true, |l| l.starts_with("ready ("));
+        s.send(&format!("solve {scramble}"));
+        s.send("wait");
+        s.send("quit");
+        let out = s.until(false, |l| l.contains(" moves, optimal ("));
+        assert_eq!(out[0], format!("# {scramble}"), "{method}");
+        let lines: Vec<&str> = out[1..].iter().map(String::as_str).collect();
+        check_output(&lines, method);
+        assert!(solves(&scrambled(scramble), solution_of(&out)), "{out:?}");
+        assert!(s.finish().is_empty());
+    }
+}
+
+/// A session of the two-phase solver: `random 1`, then `status` and `stop` once it has a
+/// solution (the best so far, checked); `stop` and `status` with nothing running; errors that
+/// leave the session going; `help`; a new solve stopping the running one; `-l` ending a solve;
+/// the end of the input stopping the running solve.
+#[test]
+fn interactive_stop_status_errors() {
+    use omelettehedron::pattern;
+    let cube = omelettehedron::bench::random_positions(1, 1)[0];
+    let p = pattern::of_cube(&cube);
+    let mut s = Session::start("two-phase", &[]);
+    s.send("random 1");
+    let out = s.until(false, |l| l.contains(" s  upper "));
+    assert_eq!(
+        out[0],
+        format!("# random (seed 1): {}", pattern::format(&p))
+    );
+    s.send("status");
+    let out = s.until(false, |l| l.starts_with("running for "));
+    let status = out.last().unwrap();
+    assert!(status.contains(", upper "), "{status}");
+    assert!(status.ends_with(": random (seed 1)"), "{status}");
+    s.send("stop");
+    let out = s.until(false, |l| l.contains("; stopped after "));
+    assert!(
+        out.last().unwrap().contains(" moves, not proven optimal"),
+        "{out:?}"
+    );
+    assert!(solves(&p, solution_of(&out)), "{out:?}");
+    for cmd in ["status", "stop"] {
+        s.send(cmd);
+        s.until(false, |l| l == "no solve running");
+    }
+
+    s.send("bogus 12");
+    s.until(true, |l| l.contains("unknown command 'bogus'"));
+    s.send("solve R U Q");
+    s.until(true, |l| l.starts_with("error: neither a scramble"));
+    s.send("solve R U -t x");
+    s.until(true, |l| l.starts_with("error: invalid value 'x'"));
+    s.send("solve R U --optimal -l 20");
+    s.until(true, |l| l.contains("--optimal cannot be used with -l"));
+    s.send_bytes(b"solve R \xff\n");
+    s.until(true, |l| l == "error: the line is not UTF-8");
+    s.send("help");
+    // (its last line)
+    s.until(false, |l| l.trim_start().starts_with("help "));
+
+    // a new solve stops the running one first
+    s.send("random 2");
+    s.send("solve R U' F2 # a comment");
+    let out = s.until(false, |l| l.contains("stopped after"));
+    assert!(out[0].starts_with("# random (seed 2): "), "{out:?}");
+    let out = s.until(false, |l| l.contains(" moves, optimal ("));
+    assert_eq!(out[0], "# R U' F2");
+    assert!(solves(&scrambled("R U' F2"), solution_of(&out)));
+    // -l ends a solve at its first solution short enough, not as stopped
+    s.send("random 3 -l 30");
+    let out = s.until(false, |l| l.contains(" moves, not proven optimal"));
+    assert!(!out.last().unwrap().contains("stopped"), "{out:?}");
+
+    s.send("random 4");
+    s.until(false, |l| l.starts_with("# random (seed 4)"));
+    let rest = s.finish();
+    assert!(
+        rest.last().is_some_and(|l| l.contains("stopped after")),
+        "{rest:?}"
+    );
+}
+
+/// The options given at the start are the defaults of every solve (here `-q` and
+/// `--fixed-orientation`), and a solve can add its own (`--inverse`); `--fixed-orientation`
+/// with slices is refused before any table is loaded.
+#[test]
+fn interactive_defaults() {
+    let scramble = "Uv D U' B' BR D U' L' BL D U' R' F";
+    let mut s = Session::start("optimal", &["-q", "--fixed-orientation"]);
+    s.send(&format!("solve {scramble}"));
+    s.send("wait");
+    s.send("solve F' R' U' --inverse");
+    s.send("wait");
+    let rest = s.finish();
+    // (-q: the solutions alone)
+    assert_eq!(rest.len(), 2, "{rest:?}");
+    assert_eq!(rest[0].split_whitespace().count(), 4, "{rest:?}");
+    assert_eq!(
+        pattern_of(&format!("{scramble} {}", rest[0])),
+        pattern_of("U U U")
+    );
+    assert!(solves(&scrambled("U R F"), &rest[1]), "{rest:?}");
+
+    let (ok, _, err) = run(
+        &[
+            "interactive",
+            "two-phase",
+            "--fixed-orientation",
+            "--moves",
+            "slice",
+        ],
+        "",
+    );
+    assert!(!ok);
+    assert!(err.contains("face turns only"), "{err}");
 }

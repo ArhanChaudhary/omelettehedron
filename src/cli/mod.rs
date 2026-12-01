@@ -7,12 +7,13 @@
 //! * [`input`]: the positions to work on: scrambles, patterns or random positions.
 //! * [`load`]: thread pools, the choice of tier and table loading.
 //! * [`report`]: what a solve prints, the same for every method.
-//! * [`solve`], [`gen`], [`bench`], [`show`], [`symmetric`]: the commands.
+//! * [`solve`], [`interactive`], [`gen`], [`bench`], [`show`], [`symmetric`]: the commands.
 
 pub mod args;
 pub mod bench;
 pub mod gen;
 pub mod input;
+pub mod interactive;
 pub mod load;
 pub mod report;
 pub mod show;

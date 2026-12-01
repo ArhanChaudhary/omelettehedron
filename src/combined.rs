@@ -121,8 +121,34 @@ pub fn solve<I: AeIndex, B: Bounds>(
     frame: Frame,
     cfg: &Config,
 ) -> Result<Outcome, String> {
-    let start = Instant::now();
     let stop = AtomicBool::new(false);
+    solve_linked(t, b, pool_tp, pool_opt, cube, frame, cfg, &stop, None)
+}
+
+/// A new bound of a combined solve: its time (seconds since the start), its solver and the
+/// bound.
+pub type OnBound<'a> = &'a (dyn Fn(f64, Source, Bound) + Sync);
+
+/// [`solve`], linked to the outside: raising `stop` from another thread ends both searches
+/// soon after, and the solve returns its bounds so far (the solve raises it too, to end both
+/// searches early); every new bound goes to `on_bound`, as well as to stdout with
+/// [`Config::print`].
+///
+/// # Errors
+///
+/// As [`solve`].
+pub fn solve_linked<I: AeIndex, B: Bounds>(
+    t: &Tables<I>,
+    b: &B,
+    pool_tp: &ThreadPool,
+    pool_opt: &ThreadPool,
+    cube: Cube,
+    frame: Frame,
+    cfg: &Config,
+    stop: &AtomicBool,
+    on_bound: Option<OnBound>,
+) -> Result<Outcome, String> {
+    let start = Instant::now();
     // the largest lower bound proven by either solver (the two-phase passes start there)
     let lower = AtomicUsize::new(0);
     let state = Mutex::new(State {
@@ -131,38 +157,39 @@ pub fn solve<I: AeIndex, B: Bounds>(
         lower: None,
         conflict: None,
     });
-    let on_bound = |source: Source, bound: Bound| {
+    let on_bound_of = |source: Source, bound: Bound| {
         let time = start.elapsed().as_secs_f64();
         let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
-        match bound {
-            Bound::Upper(m) => {
-                if s.upper.is_none_or(|u| m.len() < u.length) {
-                    s.upper = Some(Found {
-                        length: m.len(),
-                        source,
-                        time,
-                    });
-                    s.solution = Some(m.to_vec());
-                    if cfg.print {
-                        println!("{}", bound_line(time, source, bound));
-                    }
-                    if cfg.max_length.is_some_and(|l| m.len() <= l) {
-                        stop.store(true, Ordering::Relaxed);
-                    }
+        let better = match bound {
+            Bound::Upper(m) if s.upper.is_none_or(|u| m.len() < u.length) => {
+                s.upper = Some(Found {
+                    length: m.len(),
+                    source,
+                    time,
+                });
+                s.solution = Some(m.to_vec());
+                if cfg.max_length.is_some_and(|l| m.len() <= l) {
+                    stop.store(true, Ordering::Relaxed);
                 }
+                true
             }
-            Bound::Lower(l) => {
-                if s.lower.is_none_or(|x| l > x.length) {
-                    s.lower = Some(Found {
-                        length: l,
-                        source,
-                        time,
-                    });
-                    lower.fetch_max(l, Ordering::Relaxed);
-                    if cfg.print {
-                        println!("{}", bound_line(time, source, bound));
-                    }
-                }
+            Bound::Lower(l) if s.lower.is_none_or(|x| l > x.length) => {
+                s.lower = Some(Found {
+                    length: l,
+                    source,
+                    time,
+                });
+                lower.fetch_max(l, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        };
+        if better {
+            if cfg.print {
+                println!("{}", bound_line(time, source, bound));
+            }
+            if let Some(f) = on_bound {
+                f(time, source, bound);
             }
         }
         if let Some(u) = s.upper {
@@ -183,8 +210,8 @@ pub fn solve<I: AeIndex, B: Bounds>(
             }
         }
     };
-    let on_tp = |b: Bound| on_bound(Source::TwoPhase, b);
-    let on_opt = |b: Bound| on_bound(Source::Optimal, b);
+    let on_tp = |b: Bound| on_bound_of(Source::TwoPhase, b);
+    let on_opt = |b: Bound| on_bound_of(Source::Optimal, b);
     let progress = |label| {
         cfg.progress.map(|every| Progress {
             every,
@@ -195,14 +222,14 @@ pub fn solve<I: AeIndex, B: Bounds>(
     let (prog_tp, prog_opt) = (progress("two-phase: "), progress("optimal:   "));
     let watch_tp = Watch {
         progress: prog_tp.as_ref(),
-        stop: Some(&stop),
+        stop: Some(stop),
         on_bound: Some(&on_tp),
         lower: Some(&lower),
         improve: cfg.mode == TwoPhaseMode::Improve,
     };
     let watch_opt = Watch {
         progress: prog_opt.as_ref(),
-        stop: Some(&stop),
+        stop: Some(stop),
         on_bound: Some(&on_opt),
         lower: None,
         improve: false,
@@ -283,15 +310,22 @@ pub fn bound_line(time: f64, source: Source, bound: Bound) -> String {
 }
 
 /// The line after the solution: its length (`upper`) and how far it is proven (`lower`, the
-/// largest lower bound; `optimal`: they met), and the time the solve took.
+/// largest lower bound; `optimal`: they met), and the time the solve took, as `stopped after
+/// ...` if it was `stopped` from outside before it ended on its own (unless optimal).
 pub fn result_line(
     upper: Option<Found>,
     lower: Option<Found>,
     optimal: bool,
     elapsed: f64,
+    stopped: bool,
 ) -> String {
     let lower_len = lower.map_or(0, |l| l.length);
     let from = |f: Found| format!("{} at {:.3} s", f.source.name(), f.time);
+    let took = if stopped {
+        format!("stopped after {elapsed:.3} s")
+    } else {
+        format!("{elapsed:.3} s")
+    };
     match (upper, optimal) {
         (Some(u), true) if u.length == 0 => "0 moves: already solved".into(),
         (Some(u), true) => format!(
@@ -301,13 +335,10 @@ pub fn result_line(
             lower.map_or_else(String::new, from),
         ),
         (Some(u), false) => format!(
-            "{} moves, not proven optimal: no solution has fewer than {lower_len} moves; \
-             {elapsed:.3} s",
+            "{} moves, not proven optimal: no solution has fewer than {lower_len} moves; {took}",
             u.length
         ),
-        (None, _) => {
-            format!("no solution found: none has fewer than {lower_len} moves; {elapsed:.3} s")
-        }
+        (None, _) => format!("no solution found: none has fewer than {lower_len} moves; {took}"),
     }
 }
 
@@ -317,5 +348,8 @@ pub fn print_outcome(o: &Outcome) {
     if let Some(s) = &o.solution {
         println!("{}", format_moves(s));
     }
-    println!("{}", result_line(o.upper, o.lower, o.optimal, o.elapsed));
+    println!(
+        "{}",
+        result_line(o.upper, o.lower, o.optimal, o.elapsed, false)
+    );
 }

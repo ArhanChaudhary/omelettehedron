@@ -151,6 +151,16 @@ pub struct CombinedArgs {
     /// proven), instead of improving its best solution step by step
     #[arg(long, help_heading = "Search")]
     optimal: bool,
+    #[command(flatten)]
+    setup: CombinedSetup,
+    #[command(flatten)]
+    output: OutputArgs,
+}
+
+/// The threads and tables of the two solvers of a combined solve (`solve combined`,
+/// `interactive combined`).
+#[derive(clap::Args)]
+pub struct CombinedSetup {
     /// Threads in all (default: all cores), split evenly between the two solvers
     #[arg(short = 'j', long, help_heading = "Search")]
     threads: Option<usize>,
@@ -169,9 +179,76 @@ pub struct CombinedArgs {
     #[arg(long, value_enum, value_name = "TIER", help_heading = "Tables")]
     optimal_tier: Option<OptTier>,
     #[command(flatten)]
-    tables: TableArgs,
-    #[command(flatten)]
-    output: OutputArgs,
+    pub tables: TableArgs,
+}
+
+/// What [`CombinedSetup::plan`] chose: the threads and the tier of each solver.
+pub struct CombinedPlan {
+    pub tp_threads: usize,
+    pub opt_threads: usize,
+    pub tier: Tier,
+    pub opt_tier: OptTier,
+}
+
+impl CombinedSetup {
+    /// The threads and tiers (without --tier / --optimal-tier: the largest whose tables are all
+    /// there), after checking that both solvers' tables fit in memory together (2 bits per
+    /// entry; a missing table is generated, which `load` checks on its own).
+    pub fn plan(&self, quiet: bool, verbose: bool) -> Result<CombinedPlan, Error> {
+        use omelettehedron::preflight::{check_memory, Planned};
+        // threads: split evenly unless given
+        let total = self
+            .threads
+            .unwrap_or_else(rayon::current_num_threads)
+            .max(2);
+        let tp_threads = self
+            .two_phase_threads
+            .unwrap_or_else(|| {
+                self.optimal_threads
+                    .map_or(total.div_ceil(2), |o| total.saturating_sub(o))
+            })
+            .max(1);
+        let opt_threads = self
+            .optimal_threads
+            .unwrap_or_else(|| total.saturating_sub(tp_threads))
+            .max(1);
+        let dir = table_dir(self.tables.tables.as_deref());
+        let moves = self.tables.move_set();
+        let tier = two_phase_tier(self.tier, &dir, moves, "--tier", quiet)?;
+        let opt_tier = optimal_tier(self.optimal_tier, &dir, moves, "--optimal-tier", quiet)?;
+        self.tables.apply_checks();
+        let files = tier
+            .files(moves)
+            .into_iter()
+            .chain(opt_tier.files(moves).unwrap_or_default());
+        let plan: Vec<Planned> = files
+            .map(|f| {
+                let path = dir.join(&f.name);
+                let bytes = std::fs::metadata(&path).map_or(f.entries.div_ceil(4), |m| m.len());
+                Planned {
+                    path,
+                    bytes,
+                    working_set: 0,
+                }
+            })
+            .collect();
+        check_memory(&plan).map_err(|e| table_error(&dir, &e))?;
+        if verbose {
+            eprintln!(
+                "two-phase solver: {tp_threads} threads, tier {}; optimal solver: {opt_threads} \
+                 threads, tier {}; tables {:.1} GB in all",
+                tier.name(),
+                opt_tier.name(),
+                plan.iter().map(|p| p.bytes).sum::<u64>() as f64 / 1e9
+            );
+        }
+        Ok(CombinedPlan {
+            tp_threads,
+            opt_threads,
+            tier,
+            opt_tier,
+        })
+    }
 }
 
 /// Run `solve`.
@@ -190,6 +267,7 @@ fn detail(out: &OutputArgs, input: &InputArgs, jobs: &[Entry]) -> Detail {
         verbose: out.verbose,
         stats: out.verbose || out.progress.is_some(),
         header: !out.quiet && (jobs.len() > 1 || out.verbose || input.patterns),
+        iterations: out.verbose,
     }
 }
 
@@ -225,7 +303,7 @@ fn positions(
 /// The frame a fixed-orientation solution of `job` ends in: the orientation a scramble or a
 /// random position starts from; for a pattern, the hold of `--usual`, or without it the
 /// standard hold of the default colour letters.
-fn target_frame(job: &Job) -> Result<Frame, String> {
+pub fn target_frame(job: &Job) -> Result<Frame, String> {
     let Some(pi) = &job.pattern else {
         return Ok(Frame::identity());
     };
@@ -321,18 +399,7 @@ fn each(
 /// `solve two-phase`.
 fn two_phase(a: &TwoPhaseArgs) -> Result<(), Error> {
     let every = a.output.every()?;
-    let time = a.limits.duration()?;
-    // Improving: the time limit is a stopping rule (the search then keeps reporting
-    // improvements). Passes: it is a cancellation deadline, which keeps the passes.
-    let limits = tp::Limits {
-        max_solutions: a.max_solutions,
-        time: if a.optimal { None } else { time },
-        cancel_after: if a.optimal { time } else { None },
-        max_length: a.limits.max_length,
-        lower_bound: a.lower_bound,
-        improve: !a.optimal,
-        ..tp::Limits::default()
-    };
+    let limits = two_phase_limits(&a.limits, a.max_solutions, a.optimal, a.lower_bound)?;
     let quiet = a.output.quiet;
     let jobs = positions(&a.input, &a.usual, &a.orientation, quiet)?;
     let d = detail(&a.output, &a.input, &jobs);
@@ -342,7 +409,8 @@ fn two_phase(a: &TwoPhaseArgs) -> Result<(), Error> {
     p.install(|| {
         with_two_phase!(&a.tables, tier, quiet, |t| {
             let solve = |job: &Job, text: &Text| {
-                two_phase_one(&t, job, &limits, every, d, text);
+                let tracker = Tracker::new(Source::TwoPhase);
+                two_phase_one(&t, job, &limits, every, d, text, &tracker);
                 Ok(())
             };
             each(&jobs, &p, a.batch, quiet, &solve)
@@ -351,28 +419,50 @@ fn two_phase(a: &TwoPhaseArgs) -> Result<(), Error> {
     unread(&jobs)
 }
 
-/// One position with the two-phase solver.
-fn two_phase_one<I: AeIndex>(
+/// The two-phase solver's stopping rules. Improving: the time limit is a stopping rule (the
+/// search then keeps reporting improvements). Target-length passes (`optimal`): it is a
+/// cancellation deadline, which keeps the passes.
+pub fn two_phase_limits(
+    limits: &LimitArgs,
+    max_solutions: Option<u64>,
+    optimal: bool,
+    lower_bound: Option<usize>,
+) -> Result<tp::Limits, Error> {
+    let time = limits.duration()?;
+    Ok(tp::Limits {
+        max_solutions,
+        time: if optimal { None } else { time },
+        cancel_after: if optimal { time } else { None },
+        max_length: limits.max_length,
+        lower_bound,
+        improve: !optimal,
+        ..tp::Limits::default()
+    })
+}
+
+/// One position with the two-phase solver, followed by `tracker` (made just before).
+pub fn two_phase_one<I: AeIndex>(
     t: &Tables<I>,
     job: &Job,
     limits: &tp::Limits,
     every: Option<Duration>,
     d: Detail,
     text: &Text,
+    tracker: &Tracker,
 ) {
     if d.header {
         text.out(&format!("# {}", job.label));
     }
-    let tracker = Tracker::new(Source::TwoPhase, text, d.quiet);
     let limits = tp::Limits {
         orientation: job.orientation,
         ..limits.clone()
     };
     let o = {
-        let on = |b: Bound| tracker.bound(b);
+        let on = |b: Bound| tracker.bound(b, text, d.quiet);
         let progress = every.map(|e| Progress::new(e, ""));
         let watch = Watch {
             progress: progress.as_ref(),
+            stop: Some(&tracker.stop),
             on_bound: Some(&on),
             ..Watch::default()
         };
@@ -427,39 +517,43 @@ fn optimal(a: &OptimalArgs) -> Result<(), Error> {
     p.install(|| {
         let t = optimal_tables(&a.tables, tier, quiet)?;
         with_bounds!(&t, |b| {
-            let solve = |job: &Job, text: &Text| optimal_one(&b, job, &limits, every, d, text);
+            let solve = |job: &Job, text: &Text| {
+                let tracker = Tracker::new(Source::Optimal);
+                optimal_one(&b, job, &limits, every, d, text, &tracker)
+            };
             each(&jobs, &p, a.batch, quiet, &solve)
         })
     })?;
     unread(&jobs)
 }
 
-/// One position with the optimal solver.
-fn optimal_one<B: Bounds>(
+/// One position with the optimal solver, followed by `tracker` (made just before).
+pub fn optimal_one<B: Bounds>(
     b: &B,
     job: &Job,
     limits: &opt::Limits,
     every: Option<Duration>,
     d: Detail,
     text: &Text,
+    tracker: &Tracker,
 ) -> Result<(), Error> {
     if d.header {
         text.out(&format!("# {}", job.label));
     }
-    let tracker = Tracker::new(Source::Optimal, text, d.quiet);
     let limits = opt::Limits {
         orientation: job.orientation,
         ..limits.clone()
     };
     let o = {
-        let on = |b: Bound| tracker.bound(b);
+        let on = |b: Bound| tracker.bound(b, text, d.quiet);
         let progress = every.map(|e| Progress::new(e, ""));
         let watch = Watch {
             progress: progress.as_ref(),
+            stop: Some(&tracker.stop),
             on_bound: Some(&on),
             ..Watch::default()
         };
-        opt::solve_watched(b, job.cube, job.frame, &limits, d.verbose, &watch)
+        opt::solve_watched(b, job.cube, job.frame, &limits, d.iterations, &watch)
     };
     if o.stop == Stop::BadTables {
         return Err(
@@ -498,106 +592,105 @@ fn optimal_stats(o: &opt::Outcome) -> String {
 
 /// `solve combined`.
 fn both(a: &CombinedArgs) -> Result<(), Error> {
-    use omelettehedron::preflight::{check_memory, Planned};
     let every = a.output.every()?;
-    let time = a.limits.duration()?;
+    let cfg = combined_config(&a.limits, a.optimal, every)?;
     let quiet = a.output.quiet;
     let jobs = positions(&a.input, &a.usual, &a.orientation, quiet)?;
     let d = detail(&a.output, &a.input, &jobs);
-    // threads: split evenly unless given
-    let total = a.threads.unwrap_or_else(rayon::current_num_threads).max(2);
-    let n_tp = a
-        .two_phase_threads
-        .unwrap_or_else(|| {
-            a.optimal_threads
-                .map_or(total.div_ceil(2), |o| total.saturating_sub(o))
-        })
-        .max(1);
-    let n_opt = a
-        .optimal_threads
-        .unwrap_or_else(|| total.saturating_sub(n_tp))
-        .max(1);
-    // the tiers (without --tier / --optimal-tier: the largest whose tables are all there)
-    let dir = table_dir(a.tables.tables.as_deref());
-    let moves = a.tables.move_set();
-    let tier = two_phase_tier(a.tier, &dir, moves, "--tier", quiet)?;
-    let opt_tier = optimal_tier(a.optimal_tier, &dir, moves, "--optimal-tier", quiet)?;
-    // Both solvers' tables are held at once: check that they fit before loading either
-    // (2 bits per entry; a missing table is generated, which `load` checks on its own).
-    a.tables.apply_checks();
-    let files = tier
-        .files(moves)
-        .into_iter()
-        .chain(opt_tier.files(moves).unwrap_or_default());
-    let plan: Vec<Planned> = files
-        .map(|f| {
-            let path = dir.join(&f.name);
-            let bytes = std::fs::metadata(&path).map_or(f.entries.div_ceil(4), |m| m.len());
-            Planned {
-                path,
-                bytes,
-                working_set: 0,
-            }
-        })
-        .collect();
-    check_memory(&plan).map_err(|e| table_error(&dir, &e))?;
-    if a.output.verbose {
-        eprintln!(
-            "two-phase solver: {n_tp} threads, tier {}; optimal solver: {n_opt} threads, tier \
-             {}; tables {:.1} GB in all",
-            tier.name(),
-            opt_tier.name(),
-            plan.iter().map(|p| p.bytes).sum::<u64>() as f64 / 1e9
-        );
-    }
-    let (p_tp, p_opt) = (pool(Some(n_tp))?, pool(Some(n_opt))?);
-    let cfg = combined::Config {
-        time,
-        max_length: a.limits.max_length,
-        mode: if a.optimal {
-            TwoPhaseMode::Passes
-        } else {
-            TwoPhaseMode::Improve
-        },
-        progress: every,
-        print: !quiet,
-        orientation: None,
-    };
-    with_two_phase!(&a.tables, tier, quiet, |t| {
-        let ot = optimal_tables(&a.tables, opt_tier, quiet)?;
+    let plan = a.setup.plan(quiet, a.output.verbose)?;
+    let pools = (pool(Some(plan.tp_threads))?, pool(Some(plan.opt_threads))?);
+    let tables = &a.setup.tables;
+    with_two_phase!(tables, plan.tier, quiet, |t| {
+        let ot = optimal_tables(tables, plan.opt_tier, quiet)?;
         with_bounds!(&ot, |b| {
+            let both = Both {
+                t: &t,
+                b: &b,
+                pools: &pools,
+            };
             for entry in &jobs {
-                let job = match entry {
-                    Ok(j) => j,
-                    Err(bad) => {
-                        bad.report(quiet);
-                        continue;
+                match entry {
+                    Ok(job) => {
+                        let tracker = Tracker::new(Source::TwoPhase);
+                        combined_one(&both, job, &cfg, d, &Text::printed(), &tracker)?;
                     }
-                };
-                let text = Text::printed();
-                if d.header {
-                    text.out(&format!("# {}", job.label));
+                    Err(bad) => bad.report(quiet),
                 }
-                let cfg = combined::Config {
-                    orientation: job.orientation,
-                    ..cfg.clone()
-                };
-                let o = combined::solve(&t, &b, &p_tp, &p_opt, job.cube, job.frame, &cfg)?;
-                let stats = [
-                    format!("two-phase solver: {}", two_phase_stats(&o.two_phase)),
-                    optimal_stats(&o.optimal_solver),
-                ];
-                let r = Summary {
-                    solutions: o.solution.into_iter().collect(),
-                    upper: o.upper,
-                    lower: o.lower,
-                    optimal: o.optimal,
-                    elapsed: o.elapsed,
-                };
-                print_result(&text, job, &r, d, &stats);
             }
             Ok::<(), Error>(())
         })
     })?;
     unread(&jobs)
+}
+
+/// A combined solve's settings; its bounds are printed by [`combined_one`].
+pub fn combined_config(
+    limits: &LimitArgs,
+    optimal: bool,
+    every: Option<Duration>,
+) -> Result<combined::Config, Error> {
+    Ok(combined::Config {
+        time: limits.duration()?,
+        max_length: limits.max_length,
+        mode: if optimal {
+            TwoPhaseMode::Passes
+        } else {
+            TwoPhaseMode::Improve
+        },
+        progress: every,
+        print: false,
+        orientation: None,
+    })
+}
+
+/// The two solvers of a combined solve: tables and thread pools (two-phase, optimal).
+pub struct Both<'a, I: AeIndex, B: Bounds> {
+    pub t: &'a Tables<I>,
+    pub b: &'a B,
+    pub pools: &'a (rayon::ThreadPool, rayon::ThreadPool),
+}
+
+/// One position with both solvers, followed by `tracker` (made just before).
+pub fn combined_one<I: AeIndex, B: Bounds>(
+    both: &Both<I, B>,
+    job: &Job,
+    cfg: &combined::Config,
+    d: Detail,
+    text: &Text,
+    tracker: &Tracker,
+) -> Result<(), Error> {
+    if d.header {
+        text.out(&format!("# {}", job.label));
+    }
+    let cfg = combined::Config {
+        orientation: job.orientation,
+        ..cfg.clone()
+    };
+    let on = |time: f64, source: Source, b: Bound| tracker.found(time, source, b, text, d.quiet);
+    let (p_tp, p_opt) = both.pools;
+    let o = combined::solve_linked(
+        both.t,
+        both.b,
+        p_tp,
+        p_opt,
+        job.cube,
+        job.frame,
+        &cfg,
+        &tracker.stop,
+        Some(&on),
+    )?;
+    let stats = [
+        format!("two-phase solver: {}", two_phase_stats(&o.two_phase)),
+        optimal_stats(&o.optimal_solver),
+    ];
+    let r = Summary {
+        solutions: o.solution.into_iter().collect(),
+        upper: o.upper,
+        lower: o.lower,
+        optimal: o.optimal,
+        elapsed: o.elapsed,
+        stopped: tracker.halted() && !o.optimal,
+    };
+    print_result(text, job, &r, d, &stats);
+    Ok(())
 }

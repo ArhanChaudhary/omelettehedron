@@ -59,6 +59,16 @@ enum Cmd {
         #[command(subcommand)]
         solver: cli::bench::Solver,
     },
+    /// Load a solver's tables once, then solve positions given as commands on stdin
+    ///
+    /// Commands are read one per line: `solve SCRAMBLE|PATTERN` solves a position in the
+    /// background, printing as `omelettehedron solve` does; meanwhile `stop` ends it with its
+    /// best solution so far and `status` tells how it is going (`help` lists the commands).
+    #[command(visible_alias = "repl")]
+    Interactive {
+        #[command(subcommand)]
+        method: cli::interactive::Method,
+    },
     #[command(long_about = cli::show::LONG_ABOUT)]
     /// Describe positions (scrambles or patterns) without loading any table
     Show(cli::show::Args),
@@ -119,6 +129,7 @@ fn run(cli: Cli) -> Result<(), Error> {
         Cmd::Solve { method } => cli::solve::run(method),
         Cmd::Gen { solver } => cli::gen::run(solver),
         Cmd::Bench { solver } => cli::bench::run(solver),
+        Cmd::Interactive { method } => cli::interactive::run(method),
         Cmd::Show(args) => cli::show::run(&args),
         Cmd::Symmetric(args) => cli::symmetric::run(&args),
     }

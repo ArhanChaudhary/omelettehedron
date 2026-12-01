@@ -16,60 +16,76 @@ use omelettehedron::notation::{format_moves, solves_pure, PhysMove};
 use omelettehedron::pattern;
 use omelettehedron::progress::Bound;
 use std::fmt::Write as _;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-/// Where the text of one position's solve goes: printed at once, or kept (`--batch`).
+/// Where the text of one position's solve goes: printed at once, kept (`--batch`), or given
+/// line by line to a sink (`interactive`).
 pub struct Text {
-    keep: bool,
-    /// (stdout, stderr), when kept
-    kept: Mutex<(String, String)>,
+    to: To,
+}
+
+/// A line sink: `true` for a line of stderr.
+pub type Sink = Arc<dyn Fn(bool, &str) + Send + Sync>;
+
+enum To {
+    Printed,
+    /// (stdout, stderr)
+    Kept(Mutex<(String, String)>),
+    Lines(Sink),
 }
 
 impl Text {
     /// Text printed as it comes.
     pub fn printed() -> Text {
-        Text {
-            keep: false,
-            kept: Mutex::new((String::new(), String::new())),
-        }
+        Text { to: To::Printed }
     }
 
     /// Text kept until [`Text::take`].
     pub fn kept() -> Text {
         Text {
-            keep: true,
-            kept: Mutex::new((String::new(), String::new())),
+            to: To::Kept(Mutex::new((String::new(), String::new()))),
+        }
+    }
+
+    /// Text given to `sink` as it comes, a line at a time.
+    pub fn lines(sink: Sink) -> Text {
+        Text {
+            to: To::Lines(sink),
         }
     }
 
     /// A line of stdout.
     pub fn out(&self, line: &str) {
-        if self.keep {
-            let mut k = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-            k.0 += line;
-            k.0.push('\n');
-        } else {
-            println!("{line}");
-        }
+        self.line(false, line);
     }
 
     /// A line of stderr.
     pub fn err(&self, line: &str) {
-        if self.keep {
-            let mut k = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-            k.1 += line;
-            k.1.push('\n');
-        } else {
-            eprintln!("{line}");
+        self.line(true, line);
+    }
+
+    fn line(&self, err: bool, line: &str) {
+        match &self.to {
+            To::Printed if err => eprintln!("{line}"),
+            To::Printed => println!("{line}"),
+            To::Kept(k) => {
+                let mut k = k.lock().unwrap_or_else(PoisonError::into_inner);
+                let s = if err { &mut k.1 } else { &mut k.0 };
+                *s += line;
+                s.push('\n');
+            }
+            To::Lines(f) => f(err, line),
         }
     }
 
-    /// The kept text: (stdout, stderr).
+    /// The kept text: (stdout, stderr); empty unless kept.
     pub fn take(self) -> (String, String) {
-        self.kept
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
+        match self.to {
+            To::Kept(k) => k.into_inner().unwrap_or_else(PoisonError::into_inner),
+            To::Printed | To::Lines(_) => (String::new(), String::new()),
+        }
     }
 }
 
@@ -85,17 +101,23 @@ pub struct Detail {
     pub stats: bool,
     /// a `# label` line before each position
     pub header: bool,
+    /// the optimal solver's bounds at the start and each iteration, printed by the solver
+    /// (`-v`)
+    pub iterations: bool,
 }
 
-/// The bounds of one solver's search as they come: the best solution and the largest lower
-/// bound, each with its time, printed as found unless quiet (the bookkeeping that
-/// [`combined::solve`] does for two solvers).
-pub struct Tracker<'a> {
+/// One solve as the command line follows it: the best solution and the largest lower bound as
+/// they come, each with its time and solver (the bookkeeping that [`combined::solve`] does for
+/// two solvers), and the flag that stops it from outside.
+pub struct Tracker {
     start: Instant,
     source: Source,
-    text: &'a Text,
-    quiet: bool,
     state: Mutex<Bounds>,
+    /// the search's stop flag (`Watch::stop`): raised by [`Tracker::halt`], or by the search
+    /// when it ends early
+    pub stop: AtomicBool,
+    /// [`Tracker::halt`] was called
+    halted: AtomicBool,
 }
 
 /// What a [`Tracker`] holds.
@@ -114,28 +136,36 @@ pub struct Summary {
     pub lower: Option<Found>,
     pub optimal: bool,
     pub elapsed: f64,
+    /// stopped from outside before the search ended on its own
+    pub stopped: bool,
 }
 
-impl<'a> Tracker<'a> {
-    /// Bounds of `source`'s search starting now, printed to `text` unless `quiet`.
-    pub fn new(source: Source, text: &'a Text, quiet: bool) -> Tracker<'a> {
+impl Tracker {
+    /// A solve by `source` starting now.
+    pub fn new(source: Source) -> Tracker {
         Tracker {
             start: Instant::now(),
             source,
-            text,
-            quiet,
             state: Mutex::new(Bounds::default()),
+            stop: AtomicBool::new(false),
+            halted: AtomicBool::new(false),
         }
     }
 
-    /// A bound found by the search (the callback of `Watch::on_bound`).
-    pub fn bound(&self, bound: Bound) {
+    /// A bound found now by the tracker's solver (the callback of `Watch::on_bound`): kept, and
+    /// printed to `text` unless `quiet`, if it is better than all before.
+    pub fn bound(&self, bound: Bound, text: &Text, quiet: bool) {
         let time = self.start.elapsed().as_secs_f64();
+        self.found(time, self.source, bound, text, quiet);
+    }
+
+    /// A bound found by `source` `time` seconds after the start, as [`Tracker::bound`].
+    pub fn found(&self, time: f64, source: Source, bound: Bound, text: &Text, quiet: bool) {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let found = |length| {
             Some(Found {
                 length,
-                source: self.source,
+                source,
                 time,
             })
         };
@@ -151,22 +181,40 @@ impl<'a> Tracker<'a> {
             }
             _ => false,
         };
-        if better && !self.quiet {
-            self.text
-                .out(&combined::bound_line(time, self.source, bound));
+        if better && !quiet {
+            text.out(&combined::bound_line(time, source, bound));
         }
+    }
+
+    /// The bounds so far: (upper, lower).
+    pub fn bounds(&self) -> (Option<Found>, Option<Found>) {
+        let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        (s.upper, s.lower)
+    }
+
+    /// Seconds since the start.
+    pub fn elapsed(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+
+    /// Stop the search from outside: it ends soon after, with the bounds it has.
+    pub fn halt(&self) {
+        self.halted.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`Tracker::halt`] was called.
+    pub fn halted(&self) -> bool {
+        self.halted.load(Ordering::Relaxed)
     }
 
     /// The result: the best solution, or `solutions` if given (the optimal solver's, all of
     /// the optimal length), and the bounds (optimal if they met).
-    pub fn finish(self, solutions: Vec<Vec<PhysMove>>) -> Summary {
-        let elapsed = self.start.elapsed().as_secs_f64();
-        let s = self
-            .state
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
+    pub fn finish(&self, solutions: Vec<Vec<PhysMove>>) -> Summary {
+        let elapsed = self.elapsed();
+        let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let solutions = if solutions.is_empty() {
-            s.solution.into_iter().collect()
+            s.solution.iter().cloned().collect()
         } else {
             solutions
         };
@@ -179,6 +227,7 @@ impl<'a> Tracker<'a> {
             lower: s.lower,
             optimal,
             elapsed,
+            stopped: self.halted() && !optimal,
         }
     }
 }
@@ -199,7 +248,7 @@ pub fn print_result(text: &Text, job: &Job, r: &Summary, d: Detail, stats: &[Str
         text.out(&format_moves(s));
     }
     text.out(&combined::result_line(
-        r.upper, r.lower, r.optimal, r.elapsed,
+        r.upper, r.lower, r.optimal, r.elapsed, r.stopped,
     ));
     if let (Some(pi), Some(sol)) = (&job.pattern, r.solutions.first()) {
         pattern_scramble(text, pi, sol);

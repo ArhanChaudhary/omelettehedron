@@ -134,6 +134,7 @@ rules, the tables and why optimal mode stays exact.
 | `solve two-phase` | the two-phase solver: short solutions within milliseconds, then better ones until the best is proven optimal |
 | `solve optimal` | the [optimal solver](#optimal-solver): its first solution is optimal |
 | `solve combined` | [both at once](#both-solvers-at-once), until their bounds meet |
+| `interactive two-phase \| optimal \| combined` | load a solver's tables once, then solve positions given as [commands](#interactive-mode) |
 | `gen two-phase`, `gen optimal` | generate (or check) a solver's [pruning tables](#pruning-tables) ahead of time |
 | `bench two-phase`, `bench optimal` | [benchmark](#benchmarks) a solver on seeded positions |
 | `show` | describe a [position](#show-a-position) (moves or [pattern](#patterns)) without any table |
@@ -216,6 +217,58 @@ position, and nothing on stderr but errors.
 Limits can be combined; the search stops when any of them triggers. `-j N` sets the thread
 count (default: all cores). `--batch` (`solve two-phase`, `solve optimal`) solves many positions
 at once, one per thread, and prints each one's output in input order.
+
+### Interactive mode
+
+`omelettehedron interactive two-phase | optimal | combined` (alias `repl`) loads the tables
+once, then reads commands from stdin, one per line. A solve runs in the background and prints
+as `solve` does, while the next command is read:
+
+| Command | |
+|---|---|
+| `solve SCRAMBLE\|PATTERN [OPTIONS]` | solve a position (stopping the running solve first) |
+| `random [SEED] [OPTIONS]` | solve a random position (the one of `solve --random 1 --seed SEED`), its pattern printed first |
+| `stop` | stop the running solve; its result is the best found so far |
+| `status` | how long the running solve has run, and its bounds so far |
+| `wait [SECONDS]` | wait until the running solve ends (for scripts) |
+| `help [COMMAND]` | list the commands, or a command's options |
+| `quit`, `exit` | stop the running solve and exit (so does the end of the input) |
+
+It takes the options of the same `solve` method except the input, `--batch`, `--progress` and
+`--lower-bound`. The limits,
+the search options (`--fixed-orientation`, `--optimal`, `-n`, `--start-depth`), `--inverse` and
+`--usual` are the defaults of every solve, and `solve` and `random` take them too. A switch can
+only be turned on by a command, not off. Results go to stdout; the table messages, errors and
+(on a terminal) the `> ` prompt go to stderr:
+
+```text
+$ omelettehedron interactive two-phase --tier medium -j 4
+loaded tables/ae-sym288-chiral.prun (1031.9 MB)
+loaded tables/cb-sym24.prun (4.7 MB)
+ready (0.5 s); commands: solve SCRAMBLE|PATTERN, random [SEED], stop, status, wait, help, quit
+> solve U R' BL F D B' L BR
+# U R' BL F D B' L BR
+    0.001 s  lower  6  two-phase
+    0.001 s  upper  8  two-phase  BR' L' B D' F' R BL' U'
+    0.001 s  lower  8  two-phase
+BR' L' B D' F' R BL' U'
+8 moves, optimal (solution: two-phase at 0.001 s; lower bound: two-phase at 0.001 s); 0.001 s
+> random 7
+# random (seed 7): WWOAOOOAW YYPYYYRRR OGGOGWWWG YBBPBBBBP / PPPRRYRRP AGAGAAAGO RYYPBRBPB AAGWGWOOW
+    0.001 s  lower 11  two-phase
+    ...
+    0.426 s  upper 21  two-phase  D U B U R D' L R' F BL' D' F' R' U' B D' BL' F' BL' BR' BL
+> status
+running for 2.005 s, upper 21 (two-phase at 0.426 s), lower 17 (two-phase at 0.290 s): random (seed 7)
+> stop
+D U B U R D' L R' F BL' D' F' R' U' B D' BL' F' BL' BR' BL
+21 moves, not proven optimal: no solution has fewer than 17 moves; stopped after 2.006 s
+> quit
+```
+
+A solve stops within a few milliseconds of `stop`, `quit`, a new `solve` or the end of the input.
+With piped input, commands run as they arrive, so a script needs `wait` to let a solve finish.
+Without it, the next command, or the end of the input, stops the solve.
 
 ### Show a position
 

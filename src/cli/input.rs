@@ -154,7 +154,7 @@ pub fn read_jobs(input: &InputArgs, usual: Option<&str>) -> Result<Vec<Entry>, E
 }
 
 /// One position given as text: a scramble (inverted if `inverse`) or else a pattern.
-fn read_position(text: &str, inverse: bool, usual: Option<[char; 8]>) -> Result<Job, String> {
+pub fn read_position(text: &str, inverse: bool, usual: Option<[char; 8]>) -> Result<Job, String> {
     let move_error = match parse_moves(text) {
         Ok(m) => {
             let (m, label) = if inverse {
