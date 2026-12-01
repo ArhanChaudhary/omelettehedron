@@ -363,7 +363,7 @@ fn edge_table_matches_independent_bfs() {
     assert_eq!(edges.hist.iter().sum::<u64>(), N_EPERM as u64);
     let mut seen: HashSet<[u8; 12]> = HashSet::from([Cube::solved().ep]);
     let mut front = vec![Cube::solved()];
-    for d in 1..=5 {
+    for (d, &count) in edges.hist.iter().enumerate().take(6).skip(1) {
         let mut next = vec![];
         for c in &front {
             for m in 0..N_MOVES {
@@ -373,7 +373,7 @@ fn edge_table_matches_independent_bfs() {
                 }
             }
         }
-        assert_eq!(next.len() as u64, edges.hist[d], "depth {d}");
+        assert_eq!(next.len() as u64, count, "depth {d}");
         front = next;
     }
 }
