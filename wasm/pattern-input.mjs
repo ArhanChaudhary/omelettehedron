@@ -28,11 +28,24 @@ const SCHEMES = {
   lanlan: { ...Object.fromEntries(Object.entries(DEFAULTS).map(([l, [hex]]) => [l, hex])), R: DEFAULTS.G[0], G: DEFAULTS.R[0] },
 };
 const STORE_COLOURS = 'omelettehedron-pattern-colours';
+const STORE_OWN = 'omelettehedron-pattern-own-colours';
 const STORE_CELLS = 'omelettehedron-pattern';
 const SVG = 'http://www.w3.org/2000/svg';
 const SIZE = 200;
 const FRONT = [10, 30];
 const BACK = [240, 30];
+
+/** The name of the scheme with these colours, or null. */
+function schemeOf(colours) {
+  return Object.keys(SCHEMES).find((k) => SOLVED_LETTERS.every((l) => SCHEMES[k][l] === colours[l]?.toLowerCase())) ?? null;
+}
+
+/** A stored colour set with the standard colour for each missing face. */
+function completeColours(stored) {
+  return Object.fromEntries(
+    SOLVED_LETTERS.map((l) => [l, typeof stored?.[l] === 'string' ? stored[l] : DEFAULTS[l][0]]),
+  );
+}
 
 function load(key) {
   try {
@@ -87,10 +100,10 @@ export class PatternInput {
    */
   constructor(root, { onChange = () => {} } = {}) {
     this.onChange = onChange;
-    const stored = load(STORE_COLOURS);
-    this.colours = Object.fromEntries(
-      SOLVED_LETTERS.map((l) => [l, typeof stored?.[l] === 'string' ? stored[l] : DEFAULTS[l][0]]),
-    );
+    // the last colours that are not a preset scheme, for "Your own colours" (null: none yet)
+    const own = load(STORE_OWN);
+    this.own = own && completeColours(own);
+    this.setColours(completeColours(load(STORE_COLOURS)));
     const cells = load(STORE_CELLS);
     this.cells = Array.isArray(cells) && cells.length === 72 && cells.every((c) => c === null || c in DEFAULTS)
       ? cells
@@ -124,8 +137,7 @@ export class PatternInput {
       b.textContent = PICTURE_FACES[f];
       const picker = el('input', { type: 'color', 'aria-label': `Colour of ${PICTURE_FACES[f]}` });
       picker.addEventListener('input', () => {
-        this.colours[letter] = picker.value;
-        save(STORE_COLOURS, this.colours);
+        this.setColours({ ...this.colours, [letter]: picker.value });
         this.render();
       });
       const label = el('label');
@@ -154,10 +166,9 @@ export class PatternInput {
       this.scheme.append(o);
     }
     this.scheme.addEventListener('change', () => {
-      const preset = SCHEMES[this.scheme.value];
-      if (!preset) return;
-      this.colours = { ...preset };
-      save(STORE_COLOURS, this.colours);
+      const colours = SCHEMES[this.scheme.value] ?? this.own;
+      if (!colours) return;
+      this.setColours(colours);
       this.render();
     });
     this.palette.append(this.editButton, this.scheme);
@@ -228,6 +239,15 @@ export class PatternInput {
   /** The usual hold in words: the colours on U and F. */
   get usualHold() {
     return `${this.colourName(SOLVED_LETTERS[0])} on U and ${this.colourName(SOLVED_LETTERS[2])} on F`;
+  }
+
+  /** Use and store `colours`, also as the user's own unless they are a preset scheme. */
+  setColours(colours) {
+    this.colours = { ...colours };
+    save(STORE_COLOURS, this.colours);
+    if (schemeOf(colours)) return;
+    this.own = { ...colours };
+    save(STORE_OWN, this.own);
   }
 
   /** Number of stickers without a colour. */
@@ -303,8 +323,7 @@ export class PatternInput {
     }
     this.editButton.textContent = this.editing ? 'Done' : 'Change colours';
     this.edit.hidden = !this.editing;
-    const same = (preset) => SOLVED_LETTERS.every((l) => preset[l] === this.colours[l]?.toLowerCase());
-    this.scheme.value = Object.keys(SCHEMES).find((k) => same(SCHEMES[k])) ?? 'custom';
+    this.scheme.value = schemeOf(this.colours) ?? 'custom';
   }
 
   render() {
